@@ -58,6 +58,11 @@ class Controller:
         # with the fresh empty session before anyone offered to restore
         # from it.
         self.previous_snapshot = state_mod.load()
+        # window key -> (command, cwd, when typed): resume commands roost
+        # typed on a prompt but nobody has run yet. They count as the
+        # tab's last command until it runs something or is closed, so an
+        # unused restored tab keeps its prompt across any number of starts.
+        self._typed: dict[str, tuple[str, str, float]] = {}
         # Saving stays off until the restore offer has been resolved, so
         # a crash snapshot survives long enough to be acted on.
         self._snapshots_armed = False
@@ -70,6 +75,8 @@ class Controller:
         # milliseconds at best and seconds when the box is unreachable --
         # which would freeze the GUI if it ran on the main loop.
         self._poll_thread: threading.Thread | None = None
+        # Bumped by every synchronous refresh; see _deliver_windows.
+        self._generation = 0
         self._stopped = False
         # Called with (dest, session) right after roost creates a
         # session, so the window can stamp its tmux options (status bar,
@@ -134,7 +141,63 @@ class Controller:
         if self._snapshots_armed:
             return
         self._snapshots_armed = True
+        # Keep the file as it was at startup before the first write.
+        state_mod.backup_current()
         self._maybe_save_snapshot(self._state)
+
+    def resume_previous(self) -> None:
+        """Bring the tabs of the previous snapshot back, without asking.
+
+        Same tmux session as the snapshot: tabs are all still there; the
+        ones that are gone were closed by the user and stay closed. Only
+        the typed-but-unrun commands are picked up again. A newer session
+        (or none, after a reboot): every saved tab comes back, merged into
+        a matching tab where there is one, with its command typed.
+        """
+        snap = self.previous_snapshot
+        if snap is None or not snap.windows:
+            return
+        created = tmux_adapter.session_created(self._session)
+        same = (
+            created is not None
+            and snap.session_created
+            and abs(created - snap.session_created) < 1.0
+        )
+        local = {
+            w.id: w
+            for w in self._state.windows
+            if w.dest is None and w.session == self._session
+        }
+        if same:
+            for saved in snap.windows:
+                win = local.get(saved.window_id)
+                if win is not None and saved.last_command:
+                    self._note_typed(win.key, saved)
+            return
+        if not snap.session_created and created is not None:
+            # Snapshot from before session times were recorded, and the
+            # session is there: reconnect commands to their tabs, but do
+            # not guess which missing tabs were closed on purpose.
+            entries = [w for w in snap.windows if w.last_command]
+            for saved, wid in zip(
+                entries, _match_idle_windows(list(local.values()), entries)
+            ):
+                if wid is not None:
+                    self._note_typed(local[wid].key, saved)
+            return
+        running = _running_claude_ids()
+        wanted = [
+            w
+            for w in snap.windows
+            if not (w.last_command and _resume_id(w.last_command) in running)
+        ]
+        self.restore_windows(wanted)
+
+    def _note_typed(self, key: str, saved) -> None:
+        if key not in self._command_memory:
+            self._typed[key] = (
+                saved.last_command, saved.restore_cwd(), time.monotonic()
+            )
 
     def stop(self) -> None:
         self._stopped = True
@@ -153,6 +216,9 @@ class Controller:
         the destination they changed, and every other box keeps the
         windows it already had.
         """
+        # A background poll that started before this refresh would deliver
+        # a list without the window just made, clearing the selection.
+        self._generation += 1
         if only_dest is _ALL_BOXES:
             windows, errors = self._fetch_all()
         else:
@@ -163,14 +229,23 @@ class Controller:
 
     def _fetch_one(self, dest: str | None):
         """Re-poll a single box, keeping what the others last reported."""
-        kept = [w for w in self._state.windows if w.dest != dest]
         try:
             fresh = tmux_adapter.fetch_box(dest, PREVIEW_LINES)
         except TmuxError as exc:
             self._note_box(dest, False, _first_line(exc))
-            return kept, []
+            return list(self._state.windows), []
         self._note_box(dest, True)
-        return kept + fresh, []
+        # Same box order a full poll produces; appending the fresh box at
+        # the end made the tabs jump back a poll later.
+        out: list = []
+        for box in self._boxes:
+            if box == dest:
+                out.extend(fresh)
+            else:
+                out.extend(w for w in self._state.windows if w.dest == box)
+        if dest not in self._boxes:
+            out.extend(fresh)
+        return out, []
 
     def _apply_windows(self, windows) -> None:
         selected = self._state.selected_id
@@ -185,8 +260,16 @@ class Controller:
             live.add(w.key)
             if w.last_command:
                 self._command_memory[w.key] = (w.last_command, w.current_path)
+                # It ran something: what was typed there is history now.
+                self._typed.pop(w.key, None)
         for stale in [k for k in self._command_memory if k not in live]:
             del self._command_memory[stale]
+        # A closed tab takes its typed command with it. The grace period
+        # covers a poll that began before the tab existed.
+        now = time.monotonic()
+        for key in [k for k, v in self._typed.items() if k not in live]:
+            if now - self._typed[key][2] > 15.0:
+                del self._typed[key]
 
     def new_console(
         self,
@@ -473,16 +556,21 @@ class Controller:
         return windows, errors
 
     def _poll_worker(self) -> None:
+        generation = self._generation
         windows, errors = self._fetch_all()
         claudes = claude_sessions.registry_entries()
-        GLib.idle_add(self._deliver_windows, windows, errors, claudes)
+        GLib.idle_add(self._deliver_windows, windows, errors, claudes, generation)
 
-    def _deliver_windows(self, windows, errors=(), claudes=None) -> bool:
+    def _deliver_windows(
+        self, windows, errors=(), claudes=None, generation=None
+    ) -> bool:
         # Back on the main thread: safe to touch state and widgets.
         if self._stopped:
             return False
         if claudes is not None:
             self.claude_history.update(claudes)
+        if generation is not None and generation != self._generation:
+            return False  # outdated: a newer synchronous refresh won
         self._apply_windows(windows)
         for message in errors:
             self._emit_error(message)
@@ -498,12 +586,39 @@ class Controller:
         """Re-read the local registry now; a few small files, no ssh."""
         self.claude_history.update(claude_sessions.registry_entries())
 
-    def restore_claude(self, record) -> None:
-        """Bring an ended Claude session back in a new local tab, running.
+    def tab_for_claude(self, session_id: str) -> str | None:
+        """Key of the local tab this Claude session lives in, if any.
 
-        Unlike the reboot offer this does press Enter: the user clicked
-        Restore on that one session, which is the confirmation.
+        Running in a tab we show, or typed on a tab's prompt waiting for
+        Enter (restored, or remembered as that tab's last command).
         """
+        live = self.claude_history.live.get(session_id)
+        if live is not None and live.tmux_window is not None:
+            session, wid = live.tmux_window
+            for w in self._state.windows:
+                if w.dest is None and w.session == session and w.id == wid:
+                    return w.key
+        local = {w.key for w in self._state.windows if w.dest is None}
+        for key, (command, *_rest) in list(self._typed.items()) + list(
+            self._command_memory.items()
+        ):
+            if key in local and _resume_id(command) == session_id:
+                return key
+        return None
+
+    def open_claude(self, record) -> str | None:
+        """Tab key showing `record`: its existing tab, or a new one.
+
+        A new tab opens in the session's folder and runs the resume
+        command -- the user clicked Open on that one session, which is
+        the confirmation. Returns None if it runs where roost cannot show
+        it (outside tmux, or in a session roost does not watch).
+        """
+        key = self.tab_for_claude(record.session_id)
+        if key is not None:
+            return key
+        if record.session_id in self.claude_history.live:
+            return None
         try:
             if not tmux_adapter.session_exists(self._session):
                 tmux_adapter.create_session(self._session)
@@ -516,8 +631,9 @@ class Controller:
             tmux_adapter.send_text(wid, record.command, enter=True)
         except TmuxError as exc:
             self._emit_error(str(exc))
-            return
+            return None
         self.sync_now(None)
+        return f"\x1f{self._session}\x1f{wid}"
 
     def restore_windows(self, entries) -> None:
         """Recreate the given windows on this machine.
@@ -528,28 +644,49 @@ class Controller:
         """
         if not entries:
             return
+        fresh_wid = None
         try:
             if not tmux_adapter.session_exists(self._session):
-                tmux_adapter.create_session(self._session)
+                fresh_wid = tmux_adapter.create_session(
+                    self._session, cwd=entries[0].restore_cwd() or None
+                )
                 self._session_created(None, self._session)
         except TmuxError as exc:
             self._emit_error(str(exc))
             return
-        for w in entries:
-            try:
-                wid = tmux_adapter.new_window(
-                    self._session,
-                    name=w.name or None,
-                    cwd=w.restore_cwd() or None,
-                )
-            except TmuxError as exc:
-                self._emit_error(str(exc))
-                continue
-            if w.last_command:
+        # Merge into tabs that are already there for this work instead of
+        # opening duplicates: exact name matches first (all of them, so a
+        # folder match cannot steal a tab another entry is named after),
+        # then the only idle shell in the same folder.
+        targets = _match_idle_windows(self._state.windows, entries)
+        if fresh_wid:
+            # The new session's own first tab becomes the first entry.
+            targets[0] = fresh_wid
+            if entries[0].name:
+                try:
+                    tmux_adapter.rename_window(fresh_wid, entries[0].name)
+                except TmuxError:
+                    pass
+        for w, wid in zip(entries, targets):
+            if wid is None:
+                try:
+                    wid = tmux_adapter.new_window(
+                        self._session,
+                        name=w.name or None,
+                        cwd=w.restore_cwd() or None,
+                    )
+                except TmuxError as exc:
+                    self._emit_error(str(exc))
+                    continue
+            if w.last_command and not _already_typed(
+                self._state.windows, wid, w.last_command
+            ):
                 try:
                     tmux_adapter.send_text(wid, w.last_command)
                 except TmuxError:
                     pass
+            if w.last_command:
+                self._note_typed(f"\x1f{self._session}\x1f{wid}", w)
         self.sync_now(None)
 
     def _session_created(self, dest: str | None, session: str) -> None:
@@ -565,13 +702,22 @@ class Controller:
     def _maybe_save_snapshot(self, state: AppState) -> None:
         if not self.remember_tabs or not self._snapshots_armed:
             return
-        snap = state_mod.build_snapshot(
-            self._session, state.windows, self._command_memory
-        )
+        remembered = {k: (c, d) for k, (c, d, _t) in self._typed.items()}
+        remembered.update(self._command_memory)
+        snap = state_mod.build_snapshot(self._session, state.windows, remembered)
         key = state_mod.change_key(snap.windows)
         if key == self._snapshot_key:
             return
         self._snapshot_key = key
+        snap.session_created = (
+            tmux_adapter.session_created(self._session) or 0.0
+        )
+        if not snap.windows and self.previous_snapshot and not (
+            snap.session_created
+        ):
+            # No session at all (tmux not started yet, or every tab gone
+            # with the server): never let that empty the saved tabs.
+            return
         try:
             state_mod.save(snap)
         except OSError:
@@ -580,6 +726,72 @@ class Controller:
     def _emit_error(self, message: str) -> None:
         for listener in list(self._error_listeners):
             listener(message)
+
+
+_SHELLS = {"bash", "zsh", "sh", "fish", "dash"}
+# Tab names tmux or roost hand out by default; they say nothing about
+# what the tab is for, so they never count as a match by folder.
+_GENERIC_NAMES = _SHELLS | {"claude", "codex", ""}
+
+
+def _match_idle_windows(windows, entries) -> list[str | None]:
+    """For each saved entry, the id of an existing idle local tab, or None."""
+    idle = [
+        win
+        for win in windows
+        if win.dest is None and win.current_command in _SHELLS
+    ]
+    taken: set[str] = set()
+    out: list[str | None] = [None] * len(entries)
+    for i, saved in enumerate(entries):
+        for win in idle:
+            if saved.name and win.name == saved.name and win.id not in taken:
+                out[i] = win.id
+                taken.add(win.id)
+                break
+    for i, saved in enumerate(entries):
+        cwd = saved.restore_cwd()
+        if out[i] is not None or not cwd:
+            continue
+        same_dir = [
+            win
+            for win in idle
+            if win.current_path == cwd and win.id not in taken
+        ]
+        specific = [win for win in same_dir if win.name not in _GENERIC_NAMES]
+        for group in (specific, same_dir):
+            if len(group) == 1:
+                out[i] = group[0].id
+                taken.add(group[0].id)
+                break
+    return out
+
+
+def _already_typed(windows, wid: str, command: str) -> bool:
+    """Whether `command` already sits on the prompt of tab `wid`.
+
+    An earlier restore that was never sent with Enter left it there;
+    typing it again would double it on the same line.
+    """
+    for win in windows:
+        if win.id == wid and win.dest is None:
+            lines = [ln for ln in (win.preview or "").splitlines() if ln.strip()]
+            # Long commands wrap, so look at the last lines joined up.
+            return bool(lines) and command[-40:] in "".join(lines[-3:])
+    return False
+
+
+def _resume_id(command: str) -> str:
+    """The session id after --resume in a command line, or ""."""
+    parts = command.split()
+    for i, part in enumerate(parts[:-1]):
+        if part in ("--resume", "-r"):
+            return parts[i + 1].strip("'\"")
+    return ""
+
+
+def _running_claude_ids() -> set[str]:
+    return {e.session_id for e in claude_sessions.registry_entries()}
 
 
 def _first_line(exc: Exception) -> str:

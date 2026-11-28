@@ -12,7 +12,7 @@ from roost.config import TAB_LABEL_MAX_CHARS, TAB_STRIP_MULTIROW
 from roost.controller import Controller
 from roost.models import AppState, WindowInfo
 from roost.overview_page import OverviewPage
-from roost.restore_dialog import RestoreDialog
+from roost.history_window import HistoryWindow
 from roost.settings import TAB_COLORS, Settings, project_root
 from roost import box_dialog
 from roost.settings_dialog import SettingsDialog
@@ -45,6 +45,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._button_css: dict[str, Gtk.CssProvider] = {}
         self._updating_buttons = False
         self._restore_offered = False
+        self._history_window: HistoryWindow | None = None
         # The Status tab is showing (it, like Overview, has no window
         # selected, so the selection alone cannot tell them apart).
         self._status_visible = False
@@ -100,12 +101,19 @@ class MainWindow(Gtk.ApplicationWindow):
             )
         )
         self._btn_status.set_tooltip_text(
-            "Status tab: boxes, and Claude sessions to restore"
+            "Status tab: boxes, and Claude sessions"
         )
         self._btn_status.set_can_focus(False)
         self._btn_status.set_active(self._settings.show_status_tab)
         self._btn_status.connect("toggled", self._on_status_header_toggled)
         header.pack_start(self._btn_status)
+
+        self._btn_history = _hbtn(
+            "document-open-recent-symbolic",
+            "Claude session history — reopen a session, or jump to its tab",
+            self._action_history,
+        )
+        header.pack_start(self._btn_history)
 
         self._btn_rename = _hbtn(
             "document-edit-symbolic", "Rename current", self._action_rename
@@ -260,6 +268,22 @@ class MainWindow(Gtk.ApplicationWindow):
     def _action_new(self) -> None:
         self._controller.new_console()
         self._show_terminal()
+
+    def _action_history(self) -> None:
+        if self._history_window is not None:
+            self._history_window.present()
+            return
+        self._history_window = HistoryWindow(self, self._controller, self._jump_to)
+        self._history_window.connect("destroy", self._on_history_closed)
+
+    def _on_history_closed(self, *_args) -> None:
+        self._history_window = None
+
+    def _jump_to(self, key: str) -> None:
+        if self._controller.state.by_key(key) is None:
+            self._controller.sync_now(None)
+        self._on_card_activated(key)
+        self.present()
 
     def _action_overview(self) -> None:
         self._controller.clear_selection()
@@ -628,8 +652,11 @@ class MainWindow(Gtk.ApplicationWindow):
             self._status_button.set_label(label)
 
     def _on_restore_claude(self, record) -> None:
-        self._controller.restore_claude(record)
-        self._refresh_status_page()
+        key = self._controller.open_claude(record)
+        if key is not None:
+            self._jump_to(key)
+        else:
+            self._refresh_status_page()
 
     def _on_forget_claude(self, session_id: str) -> None:
         self._controller.claude_history.forget(session_id)
@@ -954,34 +981,21 @@ class MainWindow(Gtk.ApplicationWindow):
             return False
         self._restore_offered = True
         try:
-            self._offer_restore()
+            # No dialog: tabs come back where they were left, commands
+            # typed on their prompts and not run. See Controller.resume_previous.
+            if self._settings.remember_tabs:
+                self._controller.resume_previous()
         finally:
             # Whatever happened above, snapshots must start being written
             # again -- the controller holds them back until this point so
-            # that startup cannot overwrite the state we just offered.
+            # that startup cannot overwrite the state we just restored from.
             self._controller.arm_snapshots()
         return False
 
-    def _offer_restore(self) -> None:
-        if not self._controller.was_fresh_start:
-            return
-        if not self._settings.remember_tabs:
-            return
-        snap = self._controller.previous_snapshot
-        if snap is None or not snap.windows:
-            return
-        dialog = RestoreDialog(self, snap)
-        try:
-            response = dialog.run()
-            if response == Gtk.ResponseType.OK:
-                selected = dialog.get_selected()
-                if selected:
-                    self._controller.restore_windows(selected)
-        finally:
-            dialog.destroy()
-
     def _on_destroy(self, _widget) -> None:
         self._controller.stop()
+
+
 
 
 def _format_tooltip(win: WindowInfo) -> str:

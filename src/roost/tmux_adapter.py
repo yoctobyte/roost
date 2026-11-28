@@ -45,6 +45,18 @@ def has_sessions(dest: str | None = None) -> bool:
     return bool(out.strip())
 
 
+def session_created(name: str, dest: str | None = None) -> float | None:
+    """When tmux created session `name` (epoch seconds), or None if absent."""
+    try:
+        out = _run(
+            ["display-message", "-p", "-t", f"={name}:", "#{session_created}"],
+            dest,
+        )
+        return float(out.strip())
+    except (TmuxError, ValueError):
+        return None
+
+
 def create_session(name: str, dest: str | None = None, cwd: str | None = None) -> str:
     """Create a detached session. Only ever called for the user."""
     args = ["new-session", "-d", "-s", name, "-P", "-F", "#{window_id}"]

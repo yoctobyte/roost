@@ -1,9 +1,14 @@
 """Persistent snapshot of the managed tmux session.
 
-Writes a small JSON file so roost can offer to recreate windows after a
-reboot or crash. Commands are never auto-executed — the file only
-records enough to bring the user back to roughly where they were
-(window name, working directory, and the command that was running).
+Writes a small JSON file so roost can bring the tabs back after a reboot
+or crash, where they were left: each tab in its folder with its last
+command (`claude --resume <id>` for a Claude session) typed on the
+prompt. Commands are never executed; the user presses Enter.
+
+A tab stays in the snapshot until the user closes it. Telling "closed"
+from "gone in a reboot" uses the tmux session's creation time: if the
+session is the one the snapshot was taken of, a missing tab was closed;
+if it is a newer one (or there is none), every tab is brought back.
 """
 
 import json
@@ -15,8 +20,10 @@ from typing import Sequence
 from roost import claude_sessions
 from roost.models import WindowInfo
 
-SCHEMA_VERSION = 2
-_READABLE_VERSIONS = (1, 2)
+SCHEMA_VERSION = 4
+_READABLE_VERSIONS = (1, 2, 3, 4)
+# How many startup copies of the snapshot to keep in snapshots/.
+_BACKUPS_KEPT = 20
 
 
 @dataclass
@@ -35,9 +42,15 @@ class SavedWindow:
     last_command_cwd: str = ""
     # Live foreground process name at snapshot time ("bash" when idle).
     current_command: str = ""
+    # tmux window id ("@12"), meaningful only within `session_created`.
+    window_id: str = ""
 
     def restore_cwd(self) -> str:
         return self.last_command_cwd or self.cwd
+
+    def identity(self) -> tuple[str, str]:
+        """What makes two saved windows "the same thing to bring back"."""
+        return (self.last_command, self.restore_cwd())
 
 
 @dataclass
@@ -45,6 +58,9 @@ class Snapshot:
     saved_at: float = 0.0
     session: str = ""
     windows: list[SavedWindow] = field(default_factory=list)
+    # When the tmux session was created (tmux's #{session_created}); 0 if
+    # unknown, which old snapshots are.
+    session_created: float = 0.0
     version: int = SCHEMA_VERSION
 
 
@@ -57,6 +73,38 @@ def state_dir() -> str:
 
 def snapshot_path() -> str:
     return os.path.join(state_dir(), "last_session.json")
+
+
+def backup_dir() -> str:
+    return os.path.join(state_dir(), "snapshots")
+
+
+def backup_current() -> str | None:
+    """Copy the snapshot on disk aside before this run starts saving.
+
+    One copy per roost start, newest _BACKUPS_KEPT kept. Cheap insurance
+    for the case the parking logic does not cover.
+    """
+    src = snapshot_path()
+    if not os.path.exists(src):
+        return None
+    os.makedirs(backup_dir(), exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dst = os.path.join(backup_dir(), f"last_session-{stamp}.json")
+    try:
+        with open(src, "rb") as fin, open(dst, "wb") as fout:
+            fout.write(fin.read())
+    except OSError:
+        return None
+    old = sorted(
+        f for f in os.listdir(backup_dir()) if f.startswith("last_session-")
+    )
+    for name in old[:-_BACKUPS_KEPT]:
+        try:
+            os.remove(os.path.join(backup_dir(), name))
+        except OSError:
+            pass
+    return dst
 
 
 def build_snapshot(
@@ -74,7 +122,13 @@ def build_snapshot(
     claudes = claude_sessions.live_sessions()
     saved = []
     for w in windows:
-        command, command_cwd = remembered.get(w.id, ("", ""))
+        # Only this machine's managed session is restored; other boxes
+        # and sessions look after their own tabs.
+        if w.dest is not None or (w.session or session) != session:
+            continue
+        # The controller keys its memory by WindowInfo.key. Looking it up
+        # by w.id here never matched, so idle tabs lost their command.
+        command, command_cwd = remembered.get(w.key, ("", ""))
         live = (
             claudes.get((w.session or session, w.id)) if w.dest is None else None
         )
@@ -90,6 +144,7 @@ def build_snapshot(
                 last_command=command or w.last_command,
                 last_command_cwd=command_cwd,
                 current_command=w.current_command,
+                window_id=w.id,
             )
         )
     return Snapshot(saved_at=time.time(), session=session, windows=saved)
@@ -105,8 +160,33 @@ def change_key(windows: Sequence[SavedWindow]) -> tuple:
             w.last_command,
             w.last_command_cwd,
             w.current_command,
+            w.window_id,
         )
         for w in windows
+    )
+
+
+def _window_dict(w: SavedWindow) -> dict:
+    return {
+        "index": w.index,
+        "name": w.name,
+        "cwd": w.cwd,
+        "last_command": w.last_command,
+        "last_command_cwd": w.last_command_cwd,
+        "current_command": w.current_command,
+        "window_id": w.window_id,
+    }
+
+
+def _window_from(raw: dict) -> SavedWindow:
+    return SavedWindow(
+        index=int(raw.get("index", 0) or 0),
+        name=str(raw.get("name", "") or ""),
+        cwd=str(raw.get("cwd", "") or ""),
+        last_command=str(raw.get("last_command", "") or ""),
+        last_command_cwd=str(raw.get("last_command_cwd", "") or ""),
+        current_command=str(raw.get("current_command", "") or ""),
+        window_id=str(raw.get("window_id", "") or ""),
     )
 
 
@@ -117,17 +197,8 @@ def save(snap: Snapshot) -> None:
         "version": snap.version,
         "saved_at": snap.saved_at,
         "session": snap.session,
-        "windows": [
-            {
-                "index": w.index,
-                "name": w.name,
-                "cwd": w.cwd,
-                "last_command": w.last_command,
-                "last_command_cwd": w.last_command_cwd,
-                "current_command": w.current_command,
-            }
-            for w in snap.windows
-        ],
+        "session_created": snap.session_created,
+        "windows": [_window_dict(w) for w in snap.windows],
     }
     tmp = path + ".tmp"
     with open(tmp, "w") as fh:
@@ -143,25 +214,28 @@ def load() -> Snapshot | None:
         return None
     if not isinstance(data, dict) or data.get("version") not in _READABLE_VERSIONS:
         return None
-    wins: list[SavedWindow] = []
-    for raw in data.get("windows", []) or []:
-        if not isinstance(raw, dict):
-            continue
-        wins.append(
-            SavedWindow(
-                index=int(raw.get("index", 0) or 0),
-                name=str(raw.get("name", "") or ""),
-                cwd=str(raw.get("cwd", "") or ""),
-                last_command=str(raw.get("last_command", "") or ""),
-                last_command_cwd=str(raw.get("last_command_cwd", "") or ""),
-                current_command=str(raw.get("current_command", "") or ""),
-            )
-        )
+    def windows_of(key: str) -> list[SavedWindow]:
+        return [
+            _window_from(raw)
+            for raw in data.get(key, []) or []
+            if isinstance(raw, dict)
+        ]
+
+    windows = windows_of("windows")
+    # Version 3 kept not-yet-restored tabs in "parked": fold them in as
+    # ordinary tabs (without a window id, so they count as missing).
+    known = {(w.last_command, w.restore_cwd()) for w in windows if w.last_command}
+    for w in windows_of("parked"):
+        if w.last_command and (w.last_command, w.restore_cwd()) not in known:
+            w.window_id = ""
+            windows.append(w)
+            known.add((w.last_command, w.restore_cwd()))
     return Snapshot(
         version=SCHEMA_VERSION,
         saved_at=float(data.get("saved_at", 0.0) or 0.0),
         session=str(data.get("session", "") or ""),
-        windows=wins,
+        windows=windows,
+        session_created=float(data.get("session_created", 0.0) or 0.0),
     )
 
 

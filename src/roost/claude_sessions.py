@@ -238,3 +238,72 @@ class SessionHistory:
         return sorted(
             self.records.values(), key=lambda r: (r.ended, -r.last_seen)
         )
+
+
+# -- transcripts -----------------------------------------------------------
+
+
+def _projects_dir() -> str:
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    return os.path.join(base, "projects")
+
+
+_transcript_cache: dict[str, tuple[float, SessionRecord]] = {}
+
+
+def transcripts() -> list[SessionRecord]:
+    """Every conversation Claude Code kept a transcript of on this machine.
+
+    Covers sessions from before roost watched the registry. Only the head
+    of each file is read (title and folder sit at the top), and results
+    are cached by mtime, so repeat calls are cheap even with large logs.
+    """
+    out = []
+    for path in glob.glob(os.path.join(_projects_dir(), "*", "*.jsonl")):
+        sid = os.path.basename(path)[: -len(".jsonl")]
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        cached = _transcript_cache.get(path)
+        if cached is not None and cached[0] == mtime:
+            out.append(cached[1])
+            continue
+        title, cwd, first_prompt = _transcript_head(path)
+        rec = SessionRecord(
+            session_id=sid,
+            name=title or first_prompt,
+            cwd=cwd,
+            command=shlex.join(["claude", "--resume", sid]),
+            last_seen=mtime,
+            ended=True,
+        )
+        _transcript_cache[path] = (mtime, rec)
+        out.append(rec)
+    return out
+
+
+def _transcript_head(path: str, limit: int = 256 * 1024) -> tuple[str, str, str]:
+    title = cwd = prompt = ""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(limit)
+    except OSError:
+        return title, cwd, prompt
+    for line in head.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        title = title or str(d.get("customTitle") or "")
+        cwd = cwd or str(d.get("cwd") or "")
+        if not prompt and d.get("type") == "user":
+            msg = d.get("message")
+            text = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(text, str) and not text.lstrip().startswith("<"):
+                prompt = " ".join(text.split())[:60]
+        if title and cwd and prompt:
+            break
+    return title, cwd, prompt
