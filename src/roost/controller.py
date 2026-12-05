@@ -70,6 +70,9 @@ class Controller:
         # across polls so a window sitting idle at a prompt still knows
         # what it last ran.
         self._command_memory: dict[str, tuple[str, str]] = {}
+        # window key -> (`claude ... --resume <id>`, cwd): kept after that
+        # Claude exits, so the snapshot still resumes it (see build_snapshot).
+        self._claude_resume: dict[str, tuple[str, str]] = {}
         # Polling runs on a worker thread. Locally a poll costs about a
         # millisecond, but once a host is reached over ssh it is tens of
         # milliseconds at best and seconds when the box is unreachable --
@@ -174,7 +177,7 @@ class Controller:
                 if win is not None and saved.last_command:
                     self._note_typed(win.key, saved)
             return
-        if not snap.session_created and created is not None:
+        if snap.version < 4 and created is not None:
             # Snapshot from before session times were recorded, and the
             # session is there: reconnect commands to their tabs, but do
             # not guess which missing tabs were closed on purpose.
@@ -264,6 +267,8 @@ class Controller:
                 self._typed.pop(w.key, None)
         for stale in [k for k in self._command_memory if k not in live]:
             del self._command_memory[stale]
+        for stale in [k for k in self._claude_resume if k not in live]:
+            del self._claude_resume[stale]
         # A closed tab takes its typed command with it. The grace period
         # covers a poll that began before the tab existed.
         now = time.monotonic()
@@ -704,20 +709,20 @@ class Controller:
             return
         remembered = {k: (c, d) for k, (c, d, _t) in self._typed.items()}
         remembered.update(self._command_memory)
-        snap = state_mod.build_snapshot(self._session, state.windows, remembered)
+        snap = state_mod.build_snapshot(
+            self._session, state.windows, remembered, self._claude_resume
+        )
         key = state_mod.change_key(snap.windows)
         if key == self._snapshot_key:
             return
-        self._snapshot_key = key
-        snap.session_created = (
-            tmux_adapter.session_created(self._session) or 0.0
-        )
-        if not snap.windows and self.previous_snapshot and not (
-            snap.session_created
-        ):
-            # No session at all (tmux not started yet, or every tab gone
-            # with the server): never let that empty the saved tabs.
+        created = tmux_adapter.session_created(self._session)
+        if created is None:
+            # No session (tmux not started yet, or going down with the
+            # machine): what we hold is stale, and a write without a
+            # creation time would make the next start skip the restore.
             return
+        self._snapshot_key = key
+        snap.session_created = created
         try:
             state_mod.save(snap)
         except OSError:

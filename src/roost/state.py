@@ -13,6 +13,7 @@ if it is a newer one (or there is none), every tab is brought back.
 
 import json
 import os
+import shlex
 import time
 from dataclasses import dataclass, field
 from typing import Sequence
@@ -111,14 +112,23 @@ def build_snapshot(
     session: str,
     windows: Sequence[WindowInfo],
     remembered: dict[str, tuple[str, str]] | None = None,
+    resumes: dict[str, tuple[str, str]] | None = None,
 ) -> Snapshot:
     """Snapshot `windows`, preferring remembered commands over live ones.
 
-    `remembered` maps window id -> (command, cwd it was launched from),
+    `remembered` maps window key -> (command, cwd it was launched from),
     carried across polls by the controller so a window idle at a prompt
     still records what it last ran.
+
+    `resumes` maps window key -> (`claude ... --resume <id>`, cwd) and is
+    updated in place: filled while a Claude runs in the window, and used
+    once it has exited. Without it a Claude that quit (or was killed
+    first during a shutdown) fell back to the plain command it was
+    started with, and the restore opened a new, empty conversation.
     """
     remembered = remembered or {}
+    if resumes is None:
+        resumes = {}
     claudes = claude_sessions.live_sessions()
     saved = []
     for w in windows:
@@ -136,6 +146,9 @@ def build_snapshot(
             sid, claude_cwd, argv = live
             command = claude_sessions.resume_command(argv, sid)
             command_cwd = claude_cwd or command_cwd
+            resumes[w.key] = (command, command_cwd)
+        elif w.key in resumes and _is_claude(command or w.last_command):
+            command, command_cwd = resumes[w.key]
         saved.append(
             SavedWindow(
                 index=w.index,
@@ -148,6 +161,15 @@ def build_snapshot(
             )
         )
     return Snapshot(saved_at=time.time(), session=session, windows=saved)
+
+
+def _is_claude(command: str) -> bool:
+    """True for a command line that starts Claude Code."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        argv = command.split()
+    return bool(argv) and os.path.basename(argv[0]) == "claude"
 
 
 def change_key(windows: Sequence[SavedWindow]) -> tuple:
@@ -231,7 +253,8 @@ def load() -> Snapshot | None:
             windows.append(w)
             known.add((w.last_command, w.restore_cwd()))
     return Snapshot(
-        version=SCHEMA_VERSION,
+        # The file's own version: restore treats pre-v4 files differently.
+        version=int(data["version"]),
         saved_at=float(data.get("saved_at", 0.0) or 0.0),
         session=str(data.get("session", "") or ""),
         windows=windows,
